@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The publi
 config fields, the callbacks, the lifecycle payload shapes, and the instance API — none of them
 change within a major version.
 
-## [Unreleased]
+## [v3.1.0] - 2026-12-02
 
 Everything here is additive. Two v3.0 behaviors change visibly, both listed under **Changed**.
 
