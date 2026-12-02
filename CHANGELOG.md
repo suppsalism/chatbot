@@ -7,6 +7,67 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The publi
 config fields, the callbacks, the lifecycle payload shapes, and the instance API — none of them
 change within a major version.
 
+## [Unreleased]
+
+Everything here is additive. Two v3.0 behaviors change visibly, both listed under **Changed**.
+
+### Added
+
+- **`history` option — restore an earlier conversation.** `history: [{ role, text, messageId,
+feedback }]` is rendered after `initialMessages` when the widget is created, without calling any
+  callback. Each `messageId` is kept exactly as given, a `feedback` of `'up'` or `'down'` shows as
+  the active thumb (when `collectFeedback` is on), and the messages are part of `ctx.history` and
+  `getState().messages` with the usual entry shape. Like `mount`, it is read once at creation, so it
+  isn't configuration: it has no attribute, isn't in `ctx.config`, and `updateConfig()` can't
+  change it. A malformed entry is dropped with a warning rather than costing the whole history.
+
+- **Caller-chosen message ids.** A reply object may carry `messageId`, and a stream may yield
+  `{ messageId }` — alone or alongside `text`, at any point, last one wins — to give the streamed
+  bubble your server's id. `onFeedbackSubmit`, `afterSubmitMessage` and history all carry it. With
+  no id given, a UUID is generated exactly as before.
+
+- **Errors you can word and act on.** Whatever `onSendMessage` or `onSendSuggestion` throws may
+  carry:
+  - `displayText` — replaces "Something went wrong. Please try again."
+  - `retry: true` — adds a Retry button that runs stage 2 again with the same message and
+    `messageId`, through the same handler, without a second user bubble. A partial streamed bubble
+    is removed when it is clicked. Only the most recent failure can be retried: sending a new
+    message withdraws the button.
+  - `restoreDraft: true` — the message was refused: its text goes back in the composer, its bubble
+    is marked "Not sent", and it is removed from `ctx.history` and `getState().messages`. When both
+    are set, `restoreDraft` wins and `retry` is ignored with a warning, because handing the text
+    back still lets the user resend it, and lets them edit it first.
+
+  The options are read off any thrown object, not only an `Error`.
+
+- **`feedbackClearable`** (`data-feedback-clearable`, default `false`). Clicking the active thumb
+  clears the rating and calls `onFeedbackSubmit` with `value: null`. Opt-in, because `null` is a new
+  value for an existing payload.
+
+- **`ctx.signal`** — an `AbortSignal` on the second argument of `onSendMessage` and
+  `onSendSuggestion`, one per turn, aborted by `destroy()`. Pass it to `fetch()`. Whether or not you
+  do, a destroyed widget stops reading a stream (closing your generator), and a turn still in
+  flight ends silently: no error bubble, no `onMessageError`, no `afterSubmitMessage`.
+
+- **`examples/feedback-and-errors.html`** — every feature above against a fake in-page backend. A
+  panel picks how the next request fails (answer fails or stream breaks for `retry`, rate limited
+  for `restoreDraft` + `displayText`), one request at a time so Retry can succeed; a checkbox
+  refuses the next rating to show it undone; answers stream their server id last; and **Reload**
+  destroys the widget and rebuilds it from the stored `history`, ratings included. Callbacks are
+  logged on the page.
+
+### Changed
+
+- **A rating `onFeedbackSubmit` rejects is undone.** The thumbs go back to the rating they showed
+  before the click (👍 → 👎 that fails returns to 👍, not to blank), so they only ever show what
+  your backend accepted. This covers a synchronous throw as well as a rejected promise. Before, a
+  failed rating stayed highlighted.
+- **A streamed answer gets its thumbs when the stream finishes**, not when its first chunk arrives,
+  so a half-written answer can't be rated before its final id is known. Thumbs on earlier answers
+  stay usable throughout. A stream that fails partway never gets thumbs.
+- A stream chunk that adds no text no longer opens the bubble; previously an object chunk without
+  `text` appended the string `"undefined"`.
+
 ## [v3.0.1] - 2026-08-24
 
 ### Fixed

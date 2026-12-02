@@ -219,16 +219,46 @@ yet.
 | `signature` · `data-signature`                  | `boolean`           | `true`              | Shows or hides the footer credit                                                                                        |
 | `autoOpen` · `data-auto-open`                   | `boolean`           | `false`             | Opens the panel as soon as the widget mounts                                                                            |
 | `collectFeedback` · `data-collect-feedback`     | `boolean`           | `false`             | Thumbs up/down under every agent message. Pair with [`onFeedbackSubmit`](#callbacks)                                    |
+| `feedbackClearable` · `data-feedback-clearable` | `boolean`           | `false`             | Clicking the active thumb clears the rating — `onFeedbackSubmit` receives `value: null`                                 |
 | `sessionId` · `data-session`                    | `string`            | auto-generated      | Stamped on every lifecycle payload so you can correlate messages to a session in your own backend                       |
 
-Two options are **not** configuration, because neither survives
-`JSON.stringify` (see [Design notes](#design-notes)) and so neither has an
-attribute equivalent. `<ss-chat>` sets `mount` to itself automatically.
+Three options are **not** configuration. `mount` and `instanceId` don't survive
+`JSON.stringify` (see [Design notes](#design-notes)), and `history` is read once
+at creation, so `updateConfig()` can't change it and it isn't in `ctx.config`.
+None has an attribute equivalent. `<ss-chat>` sets `mount` to itself
+automatically.
 
-| Option       | Type      | Default         | What it's for                                                                                                                                                                                     |
-| ------------ | --------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mount`      | `Element` | `document.body` | Decides ownership, not layout. Everything the widget creates is a descendant of it, and `destroy()` tears down exactly that subtree. Must be an attached element — throws synchronously otherwise |
-| `instanceId` | `string`  | auto-generated  | Namespaces the DOM ids the widget generates. Pass one only when you need stable selectors for end-to-end tests                                                                                    |
+| Option       | Type             | Default         | What it's for                                                                                                                                                                                     |
+| ------------ | ---------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mount`      | `Element`        | `document.body` | Decides ownership, not layout. Everything the widget creates is a descendant of it, and `destroy()` tears down exactly that subtree. Must be an attached element — throws synchronously otherwise |
+| `instanceId` | `string`         | auto-generated  | Namespaces the DOM ids the widget generates. Pass one only when you need stable selectors for end-to-end tests                                                                                    |
+| `history`    | `HistoryEntry[]` | `[]`            | An earlier conversation to restore — see [Restoring a conversation](#restoring-a-conversation)                                                                                                    |
+
+### Restoring a conversation
+
+Fetch the visitor's earlier messages before creating the widget, and pass them
+as `history`. They render after `initialMessages`, without calling any callback,
+and are part of `ctx.history` from the first turn.
+
+```ts
+interface HistoryEntry {
+  role: 'user' | 'agent';
+  text: string; // agent text is parsed for rich text, user text never is
+  messageId: string; // kept exactly as given
+  feedback?: 'up' | 'down' | null; // shown as the active thumb when collectFeedback is on
+  timestamp?: number; // defaults to the time of creation
+}
+```
+
+```js
+const history = await fetch(`/api/conversations/${sessionId}`).then((r) => r.json());
+createChatbot({ sessionId, history, collectFeedback: true, onSendMessage });
+```
+
+A malformed entry is dropped with a console warning, never thrown — a missing
+`messageId` is generated, and an unknown `feedback` value just shows no rating.
+[`examples/feedback-and-errors.html`](./examples/feedback-and-errors.html) has a
+**Reload** button that rebuilds the widget from what a fake server stored.
 
 ## Message lifecycle
 
@@ -246,7 +276,8 @@ user submits
       │
       ├─► onSendMessage(message, ctx) ───► reply | AsyncIterable<chunk>
       │        a suggestion chip goes to onSendSuggestion instead, when one is set
-      │        throw → error bubble rendered, onMessageError called
+      │        throw → error bubble rendered, onMessageError called —
+      │                the thrown value can reword it, add Retry, or restore the draft
       │
       ├─► render reply, hide typing, unlock composer
       │
@@ -263,6 +294,7 @@ interface Message {
 
 interface Reply {
   text: string;                  // required; parsed for rich text — see below
+  messageId?: string;            // your id for this message; a UUID is generated when omitted
   suggestions?: string[];        // chips for the next turn
   form?: FormSpec;               // a form rendered inside this message
 }
@@ -271,11 +303,12 @@ type SendResult =
   | Reply                                     // one agent message
   | Reply[]                                   // one agent message per element
   | string                                    // shorthand for { text }
-  | AsyncIterable<string | { text: string }>; // streamed into a single bubble
+  | AsyncIterable<string | { text?: string; messageId?: string }>; // streamed into one bubble
 
 interface SendContext {
   history: readonly Message[];   // the conversation so far
   config: Readonly<Config>;      // the current resolved config
+  signal: AbortSignal;           // aborted by destroy() — pass it to fetch()
 }
 
 beforeSubmitMessage?: (draft: Message) => Message | false | Promise<Message | false>;
@@ -349,6 +382,69 @@ non-empty set wins. A streamed reply is always one bubble and carries no form.
 `ctx.history` is a read-only snapshot of the conversation, and `ctx.config` is
 the current resolved config — read from it rather than closing over a value that
 may go stale after `updateConfig()`.
+
+#### Your own message ids
+
+Give a reply your server's id with `messageId`, and that is the id
+`onFeedbackSubmit`, `afterSubmitMessage` and `getState()` carry. A server
+usually only knows the id of a streamed answer once it has stored it, so a
+stream may yield `{ messageId }` — on its own, at any point, last one wins:
+
+```js
+onSendMessage: async function* (message, { signal }) {
+  const res = await fetch('/api/chat', { method: 'POST', body: message.text, signal });
+  for await (const event of readEvents(res)) {
+    if (event.type === 'delta') yield event.text;
+    if (event.type === 'done') yield { messageId: event.id };
+  }
+}
+```
+
+A streamed bubble gets its thumbs when the stream finishes, so a half-written
+answer can't be rated under an id it doesn't have yet. One that fails partway
+keeps its text and never gets thumbs.
+
+#### When the reply fails
+
+A throw (or rejection) renders an error bubble and calls `onMessageError`. The
+thrown value — an `Error` or any object — can shape that bubble:
+
+| Property       | Effect                                                                                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `displayText`  | Replaces "Something went wrong. Please try again."                                                                                                             |
+| `retry`        | Adds a **Retry** button: runs this stage again with the same message and `messageId`, with no second user bubble. Withdrawn once the user sends something else |
+| `restoreDraft` | The message was refused: its text goes back in the composer, its bubble is marked "Not sent", and it leaves `ctx.history`. Wins over `retry` when both are set |
+
+```js
+onSendMessage: async (message, { signal }) => {
+  const res = await fetch('/api/chat', { method: 'POST', body: message.text, signal });
+  if (res.status === 429) {
+    const seconds = res.headers.get('Retry-After');
+    throw Object.assign(new Error('rate limited'), {
+      displayText: `Too many messages — try again in ${seconds} seconds.`,
+      restoreDraft: true,
+    });
+  }
+  if (!res.ok) throw Object.assign(new Error('answer failed'), { retry: true });
+  return res.json();
+};
+```
+
+`retry` means the message was fine and only the answer failed; `restoreDraft`
+means the message itself wasn't accepted, so resending it unchanged would fail
+the same way. That's why `restoreDraft` wins: the user can still resend the
+text, and can edit it first.
+
+[`examples/feedback-and-errors.html`](./examples/feedback-and-errors.html) lets
+you make the next request fail each of these ways, alongside clearable and
+refused ratings.
+
+#### Cancellation
+
+`ctx.signal` is aborted when the widget is destroyed. Pass it to `fetch()` so a
+request in flight stops with the widget. Either way, a destroyed widget stops
+reading your stream (closing your generator) and ends the turn silently — no
+error bubble, no `onMessageError`, no `afterSubmitMessage`.
 
 ### Rich text
 
@@ -587,16 +683,16 @@ callbacks above, these are JS-only and have no attribute equivalent.
 onReady?:            (bot: ChatbotInstance) => void;
 onOpen?:             () => void;
 onClose?:            () => void;
-onFeedbackSubmit?:   (feedback: { messageId: string; value: 'up' | 'down' }) => void;
+onFeedbackSubmit?:   (feedback: { messageId: string; value: 'up' | 'down' | null }) => void | Promise<void>;
 onMessageError?:     (error: Error, message: Message) => void;
 ```
 
-| Callback             | Fires when                                                      | Notes                                                  |
-| -------------------- | --------------------------------------------------------------- | ------------------------------------------------------ |
-| `onReady`            | The widget has mounted and is interactive                       | Once per instance                                      |
-| `onOpen` / `onClose` | The panel opens or closes                                       | However triggered — a launcher click or `bot.open()`   |
-| `onFeedbackSubmit`   | Thumbs up/down is clicked                                       | Only when `collectFeedback` is on                      |
-| `onMessageError`     | Any lifecycle error, after it has already been degraded visibly | One place to observe every failure — logging, alerting |
+| Callback             | Fires when                                                      | Notes                                                                                                                                                                   |
+| -------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `onReady`            | The widget has mounted and is interactive                       | Once per instance                                                                                                                                                       |
+| `onOpen` / `onClose` | The panel opens or closes                                       | However triggered — a launcher click or `bot.open()`                                                                                                                    |
+| `onFeedbackSubmit`   | Thumbs up/down is clicked                                       | Only when `collectFeedback` is on. `value` is `null` only with `feedbackClearable`. Throw or reject to refuse the rating: the thumbs go back to what they showed before |
+| `onMessageError`     | Any lifecycle error, after it has already been degraded visibly | One place to observe every failure — logging, alerting                                                                                                                  |
 
 ## Instance API
 
@@ -860,8 +956,10 @@ breaking widgets already deployed on pages you don't control.
 
 ## Examples
 
-Five runnable pages in [`examples/`](./examples), covering the UMD/CDN global,
-the `<ss-chat>` element, a streamed reply, reply forms, and rich text:
+Six runnable pages in [`examples/`](./examples), covering the UMD/CDN global,
+the `<ss-chat>` element, a streamed reply, reply forms, rich text, and feedback
+and errors against a backend — clearable ratings, Retry, a refused message
+restored to the composer, ids streamed last, and history restored on reload:
 
 ```bash
 npm install && npm run build
