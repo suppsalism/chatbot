@@ -316,7 +316,7 @@ beforeSubmitMessage?: (draft: Message) => Message | false | Promise<Message | fa
 onSendMessage:        (message: Message, ctx: SendContext) =>
                         SendResult | Promise<SendResult>;
 
-afterSubmitMessage?:  (message: Message, reply: Reply | Reply[]) => void | Promise<void>;
+afterSubmitMessage?:  (message: Message, reply: Reply | Reply[] | undefined) => void | Promise<void>;
 ```
 
 All three are passed through the JS options object — a function can never be an
@@ -684,7 +684,7 @@ onReady?:            (bot: ChatbotInstance) => void;
 onOpen?:             () => void;
 onClose?:            () => void;
 onFeedbackSubmit?:   (feedback: { messageId: string; value: 'up' | 'down' | null }) => void | Promise<void>;
-onMessageError?:     (error: Error, message: Message) => void;
+onMessageError?:     (error: unknown, message?: Message) => void; // whatever was thrown
 ```
 
 | Callback             | Fires when                                                      | Notes                                                                                                                                                                   |
@@ -855,10 +855,42 @@ interchangeable.
 
 ## TypeScript
 
-Type declarations ship with the package, generated from JSDoc — no separate
-`@types` package, and the library doesn't need to be written in TypeScript for
-you to get autocomplete. CDN consumers can install it for types only, without
-shipping it at runtime:
+Type declarations ship with the package — no separate `@types` package. They
+work whether your project resolves the package as ESM or CommonJS, and under
+`nodenext`, `bundler` and `node10` module resolution. Every type the README
+describes is exported by name:
+
+```ts
+import { createChatbot } from '@suppsalismjs/chatbot';
+import type {
+  Message,
+  SendContext,
+  SendResult,
+  SendErrorOptions,
+  HistoryEntry,
+  ChatbotInstance,
+} from '@suppsalismjs/chatbot';
+
+const history: HistoryEntry[] = await loadHistory();
+
+const bot: ChatbotInstance = createChatbot({
+  history,
+  onSendMessage: async (message: Message, { signal }: SendContext): Promise<SendResult> => {
+    const res = await fetch('/api/chat', { method: 'POST', body: message.text, signal });
+    if (res.status === 429) {
+      const refusal: SendErrorOptions = { displayText: 'Try again shortly.', restoreDraft: true };
+      throw Object.assign(new Error('rate limited'), refusal);
+    }
+    return res.json();
+  },
+});
+```
+
+`onMessageError` receives whatever was thrown, so its `error` is `unknown` —
+narrow it (`error instanceof Error`) before reading `.message`.
+
+CDN consumers can install the package for types only, without shipping it at
+runtime:
 
 ```bash
 npm i -D @suppsalismjs/chatbot   # types only — the runtime still comes from the CDN
@@ -869,8 +901,8 @@ declare global {
   interface Window {
     SsChat: typeof import('@suppsalismjs/chatbot') & {
       version: string;
-      instances: ReturnType<typeof import('@suppsalismjs/chatbot').createChatbot>[];
-      get(id: string): ReturnType<typeof import('@suppsalismjs/chatbot').createChatbot> | undefined;
+      instances: import('@suppsalismjs/chatbot').ChatbotInstance[];
+      get(id: string): import('@suppsalismjs/chatbot').ChatbotInstance | undefined;
     };
   }
 }

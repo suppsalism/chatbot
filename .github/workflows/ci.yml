@@ -48,6 +48,9 @@ jobs:
       - name: Verify bundle size budget
         run: npm run check:size
 
+      - name: Verify type declarations from a consumer's side
+        run: npm run check:types
+
       - name: Verify the tarball contains what it should
         run: |
           npm pack --dry-run --json > pack.json
@@ -60,6 +63,7 @@ jobs:
               'dist/chatbot.modern.js',
               'dist/chatbot.umd.js',
               'dist/index.d.ts',
+              'dist/index.d.cts',
             ];
             const missing = required.filter((f) => !names.includes(f));
             if (missing.length) {
