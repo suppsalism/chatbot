@@ -83,6 +83,15 @@ export const CONFIG_SCHEMA = [
     validate: (v) => typeof v === 'boolean',
   },
   {
+    // Opt-in because it adds `null` to onFeedbackSubmit's value, which v3.0
+    // consumers were promised would only ever be 'up' or 'down'.
+    key: 'feedbackClearable',
+    attribute: 'data-feedback-clearable',
+    type: 'boolean',
+    default: false,
+    validate: (v) => typeof v === 'boolean',
+  },
+  {
     // The one field core generates for itself — resolveConfig
     // stamps a UUID here when no layer supplies one.
     key: 'sessionId',

@@ -10,6 +10,7 @@ export class MessageWrapper {
     this.inline = inline;
     this.children = [];
     this.typing = null;
+    this.feedbackDisabled = false;
 
     this.build();
   }
@@ -55,18 +56,12 @@ export class MessageWrapper {
   }
 
   /** Appends a bubble and returns the Message instance (its setText() drives streaming). */
-  appendMessage({ role, text, avatar, brandColor, error, messageId, onFeedback, form, rich }) {
+  appendMessage(options) {
+    // A bubble that appears while a rating is in flight joins the lock in force.
     const message = new Message({
+      ...options,
       doc: this.doc,
-      role,
-      text,
-      avatar,
-      brandColor,
-      error,
-      messageId,
-      onFeedback,
-      form,
-      rich,
+      feedbackDisabled: this.feedbackDisabled,
     });
     this.children.push(message);
     this.container.appendChild(message.element);
@@ -75,7 +70,24 @@ export class MessageWrapper {
 
   /** Locks every feedback pair in the conversation together (spec: same disable pattern as suggestions). */
   setFeedbackDisabled(disabled) {
+    this.feedbackDisabled = disabled;
     this.children.forEach((child) => child.setFeedbackDisabled(disabled));
+  }
+
+  /** The most recent bubble with this id, or null. */
+  findMessage(messageId) {
+    for (let i = this.children.length - 1; i >= 0; i -= 1) {
+      if (this.children[i].messageId === messageId) return this.children[i];
+    }
+    return null;
+  }
+
+  /** Removes one bubble — a failed turn's error or partial answer, cleared by a retry. */
+  removeMessage(message) {
+    const index = this.children.indexOf(message);
+    if (index === -1) return;
+    this.children.splice(index, 1);
+    message.destroy();
   }
 
   destroy() {

@@ -44,6 +44,9 @@ export const CLASS = {
   messageLeft: 'ss-left',
   messageRight: 'ss-right',
   messageError: 'ss-message-error',
+  messageRetry: 'ss-message-retry',
+  messageUnsent: 'ss-message-unsent',
+  messageStatus: 'ss-message-status',
 
   // typing
   typing: 'ss-typing',

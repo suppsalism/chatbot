@@ -1,6 +1,7 @@
 import { generateUuid } from '../utils/uuid';
 import { warn } from '../utils/warn';
 import { batch } from '../reactive/signal';
+import { isMessageId } from './history';
 
 function report(onMessageError, error, message) {
   try {
@@ -12,6 +13,42 @@ function report(onMessageError, error, message) {
 
 function isAsyncIterable(value) {
   return Boolean(value) && typeof value[Symbol.asyncIterator] === 'function';
+}
+
+/**
+ * The turns in flight, each with its own AbortController. destroy() aborts
+ * them all: the signal reaches the consumer as `ctx.signal`, a stream stops
+ * being read, and the lifecycle ends without rendering or reporting anything,
+ * since there is no widget left to show it in.
+ */
+export function createTurns() {
+  const controllers = new Set();
+  let closed = false;
+
+  return {
+    begin() {
+      const controller = new AbortController();
+      if (closed) controller.abort();
+      else controllers.add(controller);
+      return controller;
+    },
+    end(controller) {
+      controllers.delete(controller);
+    },
+    abortAll() {
+      closed = true;
+      controllers.forEach((controller) => controller.abort());
+      controllers.clear();
+    },
+  };
+}
+
+/** The caller's id when it gave a usable one, a fresh UUID otherwise. */
+function resolveReplyId(candidate) {
+  if (candidate === undefined) return generateUuid();
+  if (isMessageId(candidate)) return candidate;
+  warn(`ignoring invalid reply messageId ${JSON.stringify(candidate)} — generating one`);
+  return generateUuid();
 }
 
 /**
@@ -40,7 +77,7 @@ function renderReplyList(replies, { view, state }) {
       throw new TypeError('[ss-chat] each reply must be an object with a string "text"');
     }
 
-    const messageId = generateUuid();
+    const messageId = resolveReplyId(reply.messageId);
     view.appendMessage({
       role: 'agent',
       text: reply.text,
@@ -80,32 +117,58 @@ function renderReplyList(replies, { view, state }) {
  *
  * @returns {object|object[]} the rendered reply, or replies.
  */
-export async function renderResult(result, { view, state }) {
+export async function renderResult(result, { view, state, signal, progress = {} }) {
   // A streamed reply is always one bubble — chunks have no room to say "start a
   // new message", and overloading them to mean that would make chunk semantics
   // ambiguous. Streaming therefore carries no form.
+  //
+  // A chunk may be `{ messageId }`, alone or with text, to give the bubble the
+  // caller's id. It can arrive at any point, typically last, since a server
+  // usually only knows the id once it has stored the answer — which is why the
+  // thumbs wait for the stream to end. The last id given wins.
   if (isAsyncIterable(result)) {
-    const messageId = generateUuid();
+    let messageId = generateUuid();
     let handle = null;
     let text = '';
 
     for await (const chunk of result) {
-      text += typeof chunk === 'string' ? chunk : chunk.text;
+      // Breaking out of for-await calls the iterator's return(), so the
+      // consumer's generator is closed rather than left running.
+      if (signal?.aborted) break;
+
+      let piece;
+      if (typeof chunk === 'string') {
+        piece = chunk;
+      } else if (chunk && typeof chunk === 'object') {
+        if (chunk.messageId !== undefined) messageId = resolveReplyId(chunk.messageId);
+        piece = typeof chunk.text === 'string' ? chunk.text : '';
+      } else {
+        warn(`ignoring a stream chunk of type ${typeof chunk} — yield a string or { text }`);
+        continue;
+      }
+
+      // An id-only chunk adds no text, and a bubble only opens for text.
+      if (piece === '') continue;
+      text += piece;
 
       if (!handle) {
         view.hideTyping();
         handle = view.beginAgentMessage({ messageId });
+        progress.partial = handle.message;
       }
 
       handle.update(text);
     }
+
+    if (signal?.aborted) return { messageId, text };
 
     if (!handle) {
       warn('onSendMessage returned a stream that yielded nothing — nothing to render');
       return { messageId, text };
     }
 
-    handle.finish();
+    handle.finish({ messageId });
+    progress.partial = undefined;
     state.appendToConversation({ messageId, role: 'agent', text, timestamp: Date.now() });
     return { messageId, text };
   }
@@ -122,17 +185,77 @@ export async function renderResult(result, { view, state }) {
 }
 
 /**
+ * What a thrown value asks of the error bubble. Read off any object, not only
+ * an Error, so a plain `throw { displayText }` works too.
+ *
+ *   displayText  replaces the default wording
+ *   retry        adds a button that runs stage 2 again with the same message
+ *   restoreDraft the message was refused: back to the composer, out of history
+ *
+ * restoreDraft and retry say opposite things — the message was bad, or only
+ * the answer failed — so when both are set the safer one wins: handing the
+ * text back still lets the user send it again, and lets them edit it first.
+ */
+function readErrorOptions(error) {
+  if (!error || typeof error !== 'object') return {};
+
+  let { displayText } = error;
+  if (displayText !== undefined && (typeof displayText !== 'string' || displayText === '')) {
+    warn('ignoring an error displayText that is not a non-empty string');
+    displayText = undefined;
+  }
+
+  const restoreDraft = error.restoreDraft === true;
+  let retry = error.retry === true;
+  if (restoreDraft && retry) {
+    warn('an error set both restoreDraft and retry — restoring the draft and ignoring retry');
+    retry = false;
+  }
+
+  return { displayText, retry, restoreDraft };
+}
+
+/**
+ * Calls onSendSuggestion for a chip, when one is registered. A synchronous
+ * throw is held rather than raised, so it surfaces at stage 2 like any other
+ * producer failure.
+ */
+function produceSuggestion(turn, history, signal) {
+  const { message, source, config, callbacks } = turn;
+  if (source !== 'suggestion' || typeof callbacks.onSendSuggestion !== 'function') return {};
+
+  try {
+    return { produced: callbacks.onSendSuggestion(message, { history, config, signal }) };
+  } catch (error) {
+    return { producerError: error };
+  }
+}
+
+/**
  * The three-stage message lifecycle:
  *   beforeSubmitMessage → onSendMessage → afterSubmitMessage
- * correlated across all three by messageId. No fetch, no retry, no timeout,
- * no abort — that boundary is held here at the code level.
+ * correlated across all three by messageId. No fetch, no timeout — that
+ * boundary is held here at the code level. Retrying is the consumer's call:
+ * it happens only when a thrown error asks for a retry button, and only when
+ * the user clicks it.
  *
  * `source` names where the turn came from. `'suggestion'` routes stage 2 to
  * `onSendSuggestion` when the consumer registered one; everything else — a
  * typed message, `bot.submit()` — always goes to `onSendMessage`.
+ *
+ * `turns` is the instance's registry of in-flight turns (see createTurns);
+ * destroy() aborts through it. Optional, so the lifecycle can run on its own.
  */
-export async function submitMessage({ text, source, config, view, state, callbacks }) {
-  const { beforeSubmitMessage, onSendMessage, afterSubmitMessage, onMessageError } = callbacks;
+export async function submitMessage({
+  text,
+  source,
+  config,
+  view,
+  state,
+  callbacks,
+  turns = createTurns(),
+}) {
+  const { beforeSubmitMessage, onMessageError } = callbacks;
 
   let message = {
     text,
@@ -152,6 +275,9 @@ export async function submitMessage({ text, source, config, view, state, callbac
   }
 
   const entry = { ...message, role: 'user' };
+  const turn = { message, source, config, view, state, callbacks, turns };
+  const controller = turns.begin();
+  if (controller.signal.aborted) return;
 
   // A chip click is answered by onSendSuggestion when one is registered, so it
   // is called here rather than at stage 2 proper: this is the last moment at
@@ -163,27 +289,50 @@ export async function submitMessage({ text, source, config, view, state, callbac
   // The history it sees already includes this message, exactly as onSendMessage's
   // does — the entry is passed in rather than committed to state, because a
   // cancelled turn must leave nothing behind.
-  let produced;
-  let producerError;
-
-  if (source === 'suggestion' && typeof callbacks.onSendSuggestion === 'function') {
-    try {
-      produced = callbacks.onSendSuggestion(message, {
-        history: state.conversation().concat(entry),
-        config,
-      });
-    } catch (error) {
-      producerError = error;
-    }
-    if (produced === false) return;
+  const early = produceSuggestion(turn, state.conversation().concat(entry), controller.signal);
+  if (early.produced === false) {
+    turns.end(controller);
+    return;
   }
 
   batch(() => {
+    view.dismissRetry();
     view.appendMessage({ role: 'user', text: message.text, messageId: message.messageId });
     state.setDisabledSubmit(true);
     view.showTyping();
   });
   state.appendToConversation(entry);
+
+  await answer(turn, controller, early);
+}
+
+/**
+ * Runs the failed turn's stage 2 again: same message, same messageId, same
+ * producer, and no second user bubble — the message is already in history.
+ * Ignored while another turn is in flight.
+ */
+function retryTurn(turn) {
+  const { view, state, turns } = turn;
+  if (state.disabledSubmit()) return undefined;
+
+  const controller = turns.begin();
+  if (controller.signal.aborted) return undefined;
+
+  batch(() => {
+    view.clearFailure();
+    state.setDisabledSubmit(true);
+    view.showTyping();
+  });
+
+  return answer(turn, controller, produceSuggestion(turn, state.conversation(), controller.signal));
+}
+
+/** Stages 2 and 3 for a message already on screen and in history. */
+async function answer(turn, controller, { produced, producerError }) {
+  const { message, config, view, state, callbacks, turns } = turn;
+  const { onSendMessage, afterSubmitMessage, onMessageError } = callbacks;
+  const { signal } = controller;
+  const progress = {};
 
   // stage 2 — the consumer produces the reply
   let reply;
@@ -198,27 +347,30 @@ export async function submitMessage({ text, source, config, view, state, callbac
     // Nothing (or `true`) back from onSendSuggestion means it declined this
     // chip, so the turn falls through to onSendMessage. `true` counts as
     // declining only so the callback's original boolean contract still holds.
-    if (result === undefined || result === null || result === true) {
+    if (!signal.aborted && (result === undefined || result === null || result === true)) {
       result = await onSendMessage(message, {
         history: state.conversation(),
         config,
+        signal,
       });
     }
 
     // A `false` that arrived from a promise is too late to cancel — the message
     // is on screen — so it ends the turn with no reply instead of erasing it.
-    if (result !== false) {
-      reply = await renderResult(result, { view, state });
+    if (!signal.aborted && result !== false) {
+      reply = await renderResult(result, { view, state, signal, progress });
     }
   } catch (error) {
-    batch(() => {
-      view.hideTyping();
-      view.appendError();
-      state.setDisabledSubmit(false);
-    });
-    report(onMessageError, error, message);
+    turns.end(controller);
+    // Destroyed mid-turn: the AbortError the consumer's fetch most likely threw
+    // is the expected outcome, not a failure, and there is nothing left to draw on.
+    if (signal.aborted) return;
+    fail(turn, error, progress.partial);
     return;
   }
+
+  turns.end(controller);
+  if (signal.aborted) return;
 
   batch(() => {
     view.hideTyping();
@@ -231,4 +383,26 @@ export async function submitMessage({ text, source, config, view, state, callbac
   } catch (error) {
     report(onMessageError, error, message);
   }
+}
+
+/** Degrades a failed stage 2 visibly, in whatever way the thrown error asked for. */
+function fail(turn, error, partial) {
+  const { message, view, state, callbacks } = turn;
+  const { displayText, retry, restoreDraft } = readErrorOptions(error);
+
+  batch(() => {
+    view.hideTyping();
+    if (restoreDraft) view.restoreDraft(message);
+    view.appendError({
+      text: displayText,
+      onRetry: retry ? () => retryTurn(turn) : undefined,
+      partial,
+    });
+    state.setDisabledSubmit(false);
+  });
+
+  // A refused message was never sent, so it must not reach the next ctx.history.
+  if (restoreDraft) state.removeFromConversation(message.messageId);
+
+  report(callbacks.onMessageError, error, message);
 }
