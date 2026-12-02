@@ -49,12 +49,15 @@ feedback }]` is rendered after `initialMessages` when the widget is created, wit
   do, a destroyed widget stops reading a stream (closing your generator), and a turn still in
   flight ends silently: no error bubble, no `onMessageError`, no `afterSubmitMessage`.
 
-- **`examples/feedback-and-errors.html`** — every feature above against a fake in-page backend. A
-  panel picks how the next request fails (answer fails or stream breaks for `retry`, rate limited
-  for `restoreDraft` + `displayText`), one request at a time so Retry can succeed; a checkbox
-  refuses the next rating to show it undone; answers stream their server id last; and **Reload**
-  destroys the widget and rebuilds it from the stored `history`, ratings included. Callbacks are
-  logged on the page.
+- **`examples/playground.html`** replaces `esm-streaming.html`, `reply-forms.html` and
+  `rich-text.html`, which all showed what a reply can be. Pick the next reply — plain, several
+  bubbles, streamed, rich text, a form, or a failure — then send any message; every callback is
+  written to a log on the page. It runs against a fake in-page backend, so it also shows ids
+  streamed last, `retry` and `restoreDraft` (each failure applies once, so Retry succeeds), a
+  refused rating undone, `feedbackClearable` and `theme` switched live with `updateConfig()`, and
+  **Reload** rebuilding the widget from the stored `history`. `cdn-umd.html` and
+  `custom-element.html` stay separate — the UMD bundle and `defineChatElement()` can each load
+  only once per page — and now log the same way.
 
 ### Changed
 
