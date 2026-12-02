@@ -11,9 +11,14 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "require": "./dist/chatbot.cjs",
-      "import": "./dist/chatbot.modern.js",
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/chatbot.modern.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/chatbot.cjs"
+      },
       "default": "./dist/chatbot.modern.js"
     },
     "./style.css": "./dist/chatbot.css",
@@ -38,11 +43,12 @@
   },
   "homepage": "https://github.com/suppsalism/chatbot#readme",
   "scripts": {
-    "build:lib": "microbundle -i src/index.js --format cjs,es,modern --css inline",
-    "build:umd": "microbundle -i src/umd.js --format umd --name SsChat --css inline",
+    "build:lib": "microbundle -i src/index.js --format cjs,es,modern --css inline --no-generateTypes",
+    "build:umd": "microbundle -i src/umd.js --format umd --name SsChat --css inline --no-generateTypes",
     "build:css": "node scripts/build-css.mjs",
-    "build": "npm run build:lib && npm run build:umd && npm run build:css",
-    "dev": "microbundle watch -i src/index.js --format cjs,es,modern --css inline",
+    "build:types": "node scripts/build-types.mjs",
+    "build": "npm run build:lib && npm run build:umd && npm run build:css && npm run build:types",
+    "dev": "microbundle watch -i src/index.js --format cjs,es,modern --css inline --no-generateTypes",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -52,8 +58,9 @@
     "format:check": "prettier --check .",
     "check:exports": "node scripts/check-exports.mjs",
     "check:size": "node scripts/check-size.mjs",
+    "check:types": "node scripts/check-types.mjs",
     "examples": "node --env-file=.env scripts/serve-examples.mjs",
-    "verify": "npm run lint && npm run format:check && npm test && npm run build && npm run check:exports && npm run check:size",
+    "verify": "npm run lint && npm run format:check && npm test && npm run build && npm run check:exports && npm run check:size && npm run check:types",
     "prepublishOnly": "npm run verify"
   },
   "keywords": [
@@ -78,6 +85,7 @@
     "jsdom": "^29.1.1",
     "microbundle": "^0.15.1",
     "prettier": "^3.3.3",
+    "typescript": "~5.6.3",
     "vitest": "^4.1.10"
   }
 }

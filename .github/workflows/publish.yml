@@ -49,6 +49,7 @@ jobs:
       - run: npm run build
       - run: npm run check:exports
       - run: npm run check:size
+      - run: npm run check:types
 
       - name: Fail if the tag does not match package.json
         run: |

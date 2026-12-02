@@ -18,8 +18,9 @@ the source is organized, the conventions we follow, and how to submit changes.
    npm run examples     # http://localhost:5000/examples/
    ```
 
-`npm run build` produces `dist/` (cjs, module, modern, umd, a standalone stylesheet, and type
-declarations generated from JSDoc) via microbundle. `dist/` is gitignored — never commit it.
+`npm run build` produces `dist/` via microbundle (cjs, module, modern, umd), plus a standalone
+stylesheet and the type declarations — `src/index.d.ts`, copied to `dist/index.d.ts` and
+`dist/index.d.cts`. `dist/` is gitignored — never commit it.
 
 ## The one rule
 
@@ -42,6 +43,7 @@ The corollary rule decides where a new option goes:
 ```
 src/
 ├── index.js            npm entry — named exports, zero side effects on import
+├── index.d.ts          the public types, hand-written — see "Type declarations" below
 ├── umd.js              CDN entry — the only file permitted to touch `window`
 ├── echo-reply.js       public helper export
 ├── core/               createChatbot, defineChatElement, the view façade, state, lifecycle
@@ -137,6 +139,7 @@ A few other conventions that are load-bearing:
 | `npm run examples`                        | Static-serve `examples/` against the current `dist/`                   |
 | `npm run check:exports`                   | Every path `package.json` declares resolves; bundles stay network-free |
 | `npm run check:size`                      | Gzip budget per bundle                                                 |
+| `npm run check:types`                     | Compiles a consumer against `dist/` under ESM, CJS, bundler and node10 |
 | `npm run verify`                          | Everything above, in the order CI runs it                              |
 
 Run `npm run verify` before opening a PR — it is exactly what CI runs, so a green local run means a
@@ -164,8 +167,23 @@ that asserts the current implementation.
 - Open PRs against `master`, and reference the related issue.
 - Fill in the PR template, including the boundary checklist.
 - Add a `CHANGELOG.md` entry under `Unreleased`.
-- Public API changes need JSDoc updates (that is what generates `dist/index.d.ts`) and a README
-  update.
+- Public API changes need a `src/index.d.ts` update, a JSDoc update, and a README update — see
+  [Type declarations](#type-declarations).
+
+## Type declarations
+
+`src/index.d.ts` is written by hand, and it is the published contract: the build copies it to
+`dist/index.d.ts` (ESM) and `dist/index.d.cts` (CommonJS). JSDoc in `src/` documents the code for
+contributors; it does not generate the types. microbundle's own type generation is switched off,
+because with a JavaScript entry it emits only re-exports from files it never writes.
+
+Change `src/index.d.ts` in the same commit as any change to a config field, a callback, a payload
+shape, or an instance method. `npm run check:types` keeps it honest two ways:
+
+- it compiles `tests/types/consumer.ts` against the built package under every module resolution a
+  consumer might use. Its `@ts-expect-error` lines assert the types stay strict, so a type that
+  turns loose fails the check too. Add a line there for anything new you declare.
+- it fails if the names `src/index.d.ts` declares differ from what the bundles export.
 
 ## Reporting bugs / requesting features
 
