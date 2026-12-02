@@ -6,16 +6,30 @@ const THUMB_UP_PATH =
 const THUMB_DOWN_PATH =
   'M22,3H20V15H22V3M1,14C1,14.55 1.45,15 2,15H8.31L7.36,19.57L7.33,19.89C7.33,20.3 7.5,20.68 7.77,20.95L8.83,22L15.41,15.41C15.78,15.05 16,14.55 16,14V5C16,3.9 15.1,3 14,3H6C5.17,3 4.46,3.5 4.16,4.22L1.14,11.27C1.05,11.5 1,11.74 1,12V14Z';
 
-/** Thumbs up/down attached to an agent message when config.collectFeedback is on. */
+/**
+ * Thumbs up/down attached to an agent message when config.collectFeedback is on.
+ *
+ * The highlight is optimistic: it moves as soon as a thumb is clicked, and
+ * goes back to the previous value if `onSubmit` resolves to `false` — so the
+ * thumbs only ever settle on a rating the consumer accepted.
+ */
 export class Feedback {
-  constructor({ doc, messageId, onSubmit = () => {} }) {
+  constructor({
+    doc,
+    messageId,
+    value = null, // a rating restored from history
+    isClearable = () => false, // read per click, so updateConfig() applies at once
+    onSubmit = () => {}, // may return (a promise of) false to reject the rating
+  }) {
     this.doc = doc;
     this.messageId = messageId;
+    this.isClearable = isClearable;
     this.onSubmit = onSubmit;
     this.listeners = [];
     this.value = null;
 
     this.build();
+    this.render(value);
   }
 
   on(node, event, handler) {
@@ -41,11 +55,11 @@ export class Feedback {
 
     this.on(up, 'click', () => {
       if (up.disabled) return;
-      this.submit('up', up, down);
+      this.submit('up');
     });
     this.on(down, 'click', () => {
       if (down.disabled) return;
-      this.submit('down', down, up);
+      this.submit('down');
     });
 
     this.element = wrapper;
@@ -53,11 +67,24 @@ export class Feedback {
     this.downButton = down;
   }
 
-  submit(value, activeButton, otherButton) {
+  /** Shows `value` as the active thumb, or neither for null. */
+  render(value) {
     this.value = value;
-    activeButton.classList.add(CLASS.feedbackActive);
-    otherButton.classList.remove(CLASS.feedbackActive);
-    this.onSubmit({ messageId: this.messageId, value });
+    this.upButton.classList.toggle(CLASS.feedbackActive, value === 'up');
+    this.downButton.classList.toggle(CLASS.feedbackActive, value === 'down');
+    this.upButton.setAttribute('aria-pressed', String(value === 'up'));
+    this.downButton.setAttribute('aria-pressed', String(value === 'down'));
+  }
+
+  async submit(clicked) {
+    const previous = this.value;
+    // Clicking the active thumb clears it only when clearing is opted into;
+    // otherwise it re-sends the same rating, exactly as in v3.0.
+    const value = clicked === previous && this.isClearable() ? null : clicked;
+
+    this.render(value);
+    const accepted = await this.onSubmit({ messageId: this.messageId, value });
+    if (accepted === false) this.render(previous);
   }
 
   setDisabled(disabled) {

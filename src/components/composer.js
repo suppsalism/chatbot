@@ -98,6 +98,20 @@ export class Composer {
     this.textarea = textarea;
   }
 
+  /**
+   * Puts `text` back in the composer — a refused message, returned for editing.
+   * Line breaks become <br>, the form readEditableText() reads back as "\n",
+   * so the round trip is exact.
+   */
+  setText(text) {
+    this.textarea.textContent = '';
+    text.split('\n').forEach((line, index) => {
+      if (index > 0) this.textarea.appendChild(this.doc.createElement('br'));
+      if (line) this.textarea.appendChild(this.doc.createTextNode(line));
+    });
+    this.setMessage(text);
+  }
+
   setPlaceholder(placeholder) {
     this.placeholder = placeholder;
     this.textarea.setAttribute('placeholder', placeholder);

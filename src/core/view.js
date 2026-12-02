@@ -8,7 +8,9 @@ import { Signature } from '../components/signature';
 
 import { submitMessage, renderResult } from './lifecycle';
 import { normalizeFormSpec } from './form-spec';
-import { safeInvoke, reportError } from './safe-invoke';
+import { reportError } from './safe-invoke';
+
+const DEFAULT_ERROR_TEXT = 'Something went wrong. Please try again.';
 
 /**
  * Builds the component tree inside the iframe document and returns the `view`
@@ -17,9 +19,14 @@ import { safeInvoke, reportError } from './safe-invoke';
  * what keeps createChatbot() pure wiring and makes destroy() a single call.
  *
  * @returns {{
- *   appendMessage: (entry: {role: string, text: string, messageId?: string}) => object,
- *   beginAgentMessage: (entry: {messageId: string}) => {update: (text: string) => void, finish: () => void},
- *   appendError: () => void,
+ *   appendMessage: (entry: {role: string, text: string, messageId?: string,
+ *     feedback?: 'up'|'down'|null, form?: object}) => object,
+ *   beginAgentMessage: (entry: {messageId: string}) =>
+ *     {update: (text: string) => void, finish: (final: {messageId: string}) => void},
+ *   appendError: (options?: {text?: string, onRetry?: () => void}) => void,
+ *   dismissRetry: () => void,
+ *   clearFailure: () => void,
+ *   restoreDraft: (message: {messageId: string, text: string}) => void,
  *   showTyping: () => void,
  *   hideTyping: () => void,
  *   setSuggestions: (list: string[]) => void,
@@ -28,7 +35,16 @@ import { safeInvoke, reportError } from './safe-invoke';
  *   destroy: () => void,
  * }}
  */
-export function createView({ doc, shell, getConfig, state, callbacks, closeChat, toggleChat }) {
+export function createView({
+  doc,
+  shell,
+  getConfig,
+  state,
+  callbacks,
+  turns,
+  closeChat,
+  toggleChat,
+}) {
   const wrapper = new Wrapper({ doc });
 
   const launcher = new Launcher({
@@ -59,7 +75,7 @@ export function createView({ doc, shell, getConfig, state, callbacks, closeChat,
     setMessage: state.setMessage,
     disabledSubmit: state.disabledSubmit,
     placeholder: getConfig().placeholder,
-    onSend: (text) => submitMessage({ text, config: getConfig(), view, state, callbacks }),
+    onSend: (text) => submitMessage({ text, config: getConfig(), view, state, callbacks, turns }),
   });
   wrapper.content.appendChild(composer.element);
 
@@ -71,23 +87,50 @@ export function createView({ doc, shell, getConfig, state, callbacks, closeChat,
 
   doc.body.appendChild(wrapper.element);
 
+  /**
+   * Hands a rating to onFeedbackSubmit. Resolves to false when the callback
+   * throws or rejects, which is what tells the thumbs to go back to the rating
+   * they showed before — they only ever settle on one the consumer accepted.
+   * Every pair is locked meanwhile, so two ratings are never in flight at once.
+   */
   async function handleFeedback(fb) {
     messageWrapper.setFeedbackDisabled(true);
     try {
-      await safeInvoke(callbacks.onFeedbackSubmit, callbacks, fb);
-    } catch {
-      // already reported via safeInvoke -> onMessageError
+      await callbacks.onFeedbackSubmit?.(fb);
+      return true;
+    } catch (error) {
+      reportError(callbacks, error);
+      return false;
     } finally {
       messageWrapper.setFeedbackDisabled(false);
     }
   }
+
+  const isFeedbackClearable = () => getConfig().feedbackClearable;
+
+  function feedbackHandler(role) {
+    return role === 'agent' && getConfig().collectFeedback ? handleFeedback : undefined;
+  }
+
+  // The failed turn on screen, if any: its error bubble and, for a stream that
+  // broke partway, its partial answer. Only one turn can be retried — the most
+  // recent — so this is a single slot.
+  let failure = null;
 
   // Chips run the same lifecycle as a typed message; `source` is what lets
   // stage 2 pick onSendSuggestion over onSendMessage. The choice lives in
   // lifecycle.js because it has to sit between beforeSubmitMessage and the
   // first render, which is not something the view can see.
   function handleSuggestionClick(text) {
-    submitMessage({ text, source: 'suggestion', config: getConfig(), view, state, callbacks });
+    submitMessage({
+      text,
+      source: 'suggestion',
+      config: getConfig(),
+      view,
+      state,
+      callbacks,
+      turns,
+    });
   }
 
   /**
@@ -138,7 +181,7 @@ export function createView({ doc, shell, getConfig, state, callbacks, closeChat,
   });
 
   const view = {
-    appendMessage({ role, text, messageId, form }) {
+    appendMessage({ role, text, messageId, form, feedback }) {
       const config = getConfig();
       const spec = role === 'agent' ? normalizeFormSpec(form, { messageId }) : null;
 
@@ -156,12 +199,17 @@ export function createView({ doc, shell, getConfig, state, callbacks, closeChat,
         messageId,
         avatar: role === 'agent' ? config.avatar : undefined,
         brandColor: config.brandColor,
-        onFeedback: role === 'agent' && config.collectFeedback ? handleFeedback : undefined,
+        onFeedback: feedbackHandler(role),
+        feedback,
+        isFeedbackClearable,
         form: wired,
         rich: role === 'agent',
       });
     },
 
+    // The thumbs stay off a streaming bubble until finish(): a half-written
+    // answer can't be rated, and its final id may only arrive with the last
+    // chunk. A stream that fails never finishes, so it never gets thumbs.
     beginAgentMessage({ messageId }) {
       const config = getConfig();
       const message = messageWrapper.appendMessage({
@@ -170,24 +218,57 @@ export function createView({ doc, shell, getConfig, state, callbacks, closeChat,
         messageId,
         avatar: config.avatar,
         brandColor: config.brandColor,
-        onFeedback: config.collectFeedback ? handleFeedback : undefined,
+        onFeedback: feedbackHandler('agent'),
+        isFeedbackClearable,
+        deferFeedback: true,
         rich: true,
       });
       return {
         update: (text) => message.setText(text),
-        finish: () => {},
+        finish: ({ messageId: finalId } = {}) => {
+          message.showFeedback({ messageId: finalId, disabled: messageWrapper.feedbackDisabled });
+        },
+        message,
       };
     },
 
-    appendError() {
+    /**
+     * Renders the failed-turn bubble. `text` replaces the default wording;
+     * `onRetry` adds a button that runs the turn again. `partial` is the bubble
+     * of a stream that broke partway, removed along with the error on retry.
+     */
+    appendError({ text, onRetry, partial } = {}) {
       const config = getConfig();
-      messageWrapper.appendMessage({
+      view.dismissRetry();
+      const error = messageWrapper.appendMessage({
         role: 'agent',
-        text: 'Something went wrong. Please try again.',
+        text: text ?? DEFAULT_ERROR_TEXT,
         error: true,
         avatar: config.avatar,
         brandColor: config.brandColor,
+        onRetry,
       });
+      failure = onRetry ? { error, partial } : null;
+    },
+
+    /** A new turn has started, so the previous failure can no longer be retried. */
+    dismissRetry() {
+      failure?.error.removeRetry();
+      failure = null;
+    },
+
+    /** A retry has started: the failed turn's error and partial answer give way to it. */
+    clearFailure() {
+      if (!failure) return;
+      messageWrapper.removeMessage(failure.error);
+      if (failure.partial) messageWrapper.removeMessage(failure.partial);
+      failure = null;
+    },
+
+    /** A refused message: its bubble reads as not sent, and its text goes back in the composer. */
+    restoreDraft({ messageId, text }) {
+      messageWrapper.findMessage(messageId)?.markUnsent();
+      composer.setText(text);
     },
 
     showTyping() {

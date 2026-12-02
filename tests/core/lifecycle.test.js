@@ -21,6 +21,11 @@ function createFakeView() {
     hideTyping: vi.fn(record('hideTyping')),
     setSuggestions: vi.fn(record('setSuggestions')),
     setSubmitDisabled: vi.fn(record('setSubmitDisabled')),
+    // Called at the start of every turn; left out of `calls` so the ordering
+    // assertions below stay about what the user sees.
+    dismissRetry: vi.fn(),
+    clearFailure: vi.fn(record('clearFailure')),
+    restoreDraft: vi.fn(record('restoreDraft')),
     beginAgentMessage: vi.fn(({ messageId }) => {
       calls.push(['beginAgentMessage', { messageId }]);
       return {

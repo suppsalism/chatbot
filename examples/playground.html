@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@suppsalismjs/chatbot — playground</title>
+    <link rel="stylesheet" href="./shared/example.css" />
+    <script src="./shared/log.js"></script>
+  </head>
+  <body>
+    <h1>Playground</h1>
+    <p>
+      One widget, created with <code>createChatbot()</code>, backed by a fake server that lives in
+      this page. <strong>Pick what the next reply should be, then send any message.</strong> Every
+      callback the widget fires is written to the log below. Nothing leaves the page.
+    </p>
+    <p>
+      Failures marked <em>once</em> apply to a single request, then the picker goes back to what it
+      was, which is what lets <strong>Retry</strong> succeed. Every other choice stays until you
+      change it.
+    </p>
+
+    <fieldset>
+      <legend>Next reply</legend>
+      <!-- Filled from REPLIES below, so each choice and its code live in one place. -->
+      <div class="groups" id="choices"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Options</legend>
+      <label>
+        <input type="checkbox" id="opt-feedback" checked /> <code>collectFeedback</code> — thumbs on
+        new agent messages
+      </label>
+      <label>
+        <input type="checkbox" id="opt-clearable" checked /> <code>feedbackClearable</code> — click
+        the active thumb to clear it
+      </label>
+      <label>
+        <input type="checkbox" id="opt-reject-rating" /> Reject the next rating <em>(once)</em> —
+        the thumbs go back to what they were
+      </label>
+      <label><input type="checkbox" id="opt-dark" /> <code>theme: 'dark'</code></label>
+      <button type="button" id="reload">Reload — rebuild from the stored history</button>
+    </fieldset>
+
+    <div class="log-header">
+      <h2>Log</h2>
+      <button type="button" id="clear-log">Clear</button>
+    </div>
+    <pre id="log" aria-live="polite"></pre>
+
+    <details>
+      <summary>Rich-text syntax</summary>
+      <p>
+        Agent replies are parsed; what the visitor types never is. Type <code>**bold**</code>
+        yourself and your own bubble shows the asterisks.
+      </p>
+      <table>
+        <tr>
+          <th>Reply text</th>
+          <th>Renders as</th>
+        </tr>
+        <tr>
+          <td><code>**Total:** $9</code></td>
+          <td><strong>Total:</strong> $9</td>
+        </tr>
+        <tr>
+          <td><code>*roughly*</code></td>
+          <td><em>roughly</em></td>
+        </tr>
+        <tr>
+          <td><code>* Free</code></td>
+          <td>a bullet item</td>
+        </tr>
+        <tr>
+          <td><code>1. Free</code></td>
+          <td>a numbered item</td>
+        </tr>
+        <tr>
+          <td><code>\n</code></td>
+          <td>a line break</td>
+        </tr>
+      </table>
+    </details>
+
+    <div id="chat-root"></div>
+
+    <script type="module">
+      import { createChatbot } from '../dist/chatbot.modern.js';
+
+      const $ = (selector) => document.querySelector(selector);
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const log = window.log;
+
+      // --- A fake backend ----------------------------------------------------
+      // Stands in for your server: it stores every message under its own id and
+      // stores ratings, which is what lets Reload rebuild the conversation.
+
+      const server = {
+        messages: [],
+        nextId: 1,
+
+        storeUser(message) {
+          // A retry sends the same messageId again; store it once.
+          if (this.messages.some((m) => m.messageId === message.messageId)) return;
+          this.messages.push({ role: 'user', text: message.text, messageId: message.messageId });
+        },
+
+        /** Stores an agent message and returns the id the server gave it. */
+        storeAgent(text) {
+          const messageId = `srv-${this.nextId++}`;
+          this.messages.push({ role: 'agent', text, messageId, feedback: null });
+          return messageId;
+        },
+
+        /** Gives every reply of a non-streamed result a server id. */
+        stamp(result) {
+          const list = Array.isArray(result) ? result : [result];
+          const stamped = list.map((reply) => ({
+            ...reply,
+            messageId: this.storeAgent(reply.text),
+          }));
+          return Array.isArray(result) ? stamped : stamped[0];
+        },
+
+        async rate({ messageId, value }) {
+          await sleep(300);
+          if ($('#opt-reject-rating').checked) {
+            $('#opt-reject-rating').checked = false;
+            throw new Error('rating refused by the server');
+          }
+          const stored = this.messages.find((m) => m.messageId === messageId);
+          if (stored) stored.feedback = value;
+        },
+      };
+
+      /**
+       * Streams `chunks` with a delay, then yields the server's id last — a server
+       * usually only has one once the answer is stored. Stops if the widget is
+       * destroyed mid-stream (try Reload while an answer is streaming).
+       */
+      async function* stream(chunks, signal, { breakAt } = {}) {
+        for (const [index, chunk] of chunks.entries()) {
+          if (signal.aborted) return;
+          if (index === breakAt) {
+            throw Object.assign(new Error('ANSWER_FAILED (mid-stream)'), { retry: true });
+          }
+          await sleep(120);
+          yield chunk;
+        }
+        yield { messageId: server.storeAgent(chunks.join('')) };
+      }
+
+      const words = (text) => text.split(/(?<= )/);
+
+      // --- Forms ---------------------------------------------------------------
+
+      const leadForm = {
+        id: 'lead',
+        title: 'Please share your name and email so we can follow up with you later.',
+        fields: [
+          { name: 'name', label: 'Name', required: true, placeholder: 'Ada Lovelace' },
+          { name: 'email', label: 'Email', type: 'email', required: true },
+          { name: 'note', label: 'Anything else?', type: 'textarea' },
+          { name: 'optIn', label: 'Email me product updates', type: 'checkbox' },
+        ],
+        onSubmit: async (values, ctx) => {
+          log('form', `${ctx.formId} ${JSON.stringify(values)}`);
+          await sleep(500);
+          // A reply returned here is answered in the conversation, and the form locks.
+          return server.stamp({
+            text: `Thanks ${values.name}! We'll be in touch at ${values.email}.`,
+          });
+        },
+      };
+
+      const planForm = {
+        id: 'plan',
+        title: 'Which plan are you on?',
+        submitLabel: 'Continue',
+        fields: [
+          {
+            name: 'plan',
+            label: 'Plan',
+            type: 'select',
+            options: [
+              'Free',
+              { value: 'pro', label: 'Pro' },
+              { value: 'ent', label: 'Enterprise' },
+            ],
+          },
+          { name: 'seats', label: 'Seats', type: 'number', value: '1' },
+          { name: 'trial', label: "I'm still on a trial", type: 'checkbox' },
+        ],
+        onSubmit: (values, ctx) => {
+          log('form', `${ctx.formId} ${JSON.stringify(values)}`);
+          // An array of replies renders as several bubbles.
+          return server.stamp([
+            { text: `Noted: **${values.plan}**, ${values.seats} seat(s).` },
+            { text: 'Anything else?' },
+          ]);
+        },
+      };
+
+      const rejectingForm = {
+        id: 'reject',
+        title: 'This one always rejects, to show a server-side failure.',
+        fields: [{ name: 'code', label: 'Discount code', required: true }],
+        onSubmit: async (values, ctx) => {
+          log('form', `${ctx.formId} rejected ${JSON.stringify(values)}`);
+          await sleep(400);
+          return false; // the form stays editable
+        },
+      };
+
+      // --- Every choice in the picker --------------------------------------------
+      // One entry per choice: its label, its group, and the function that answers.
+      // `once` marks a failure that resets the picker after one request;
+      // `refused` marks one the server rejects before storing the message.
+
+      const PLANS = [
+        'Here is what we offer:',
+        '* **Free** — 100 messages a month',
+        '* **Pro** — $9/mo, unlimited',
+        '* **Enterprise** — talk to us',
+        'Everything *except* Enterprise is self-serve.',
+      ].join('\n');
+
+      const REPLIES = {
+        plain: {
+          group: 'Replies',
+          label: 'Plain text, with chips',
+          reply: (message) =>
+            server.stamp({
+              text: `You said: "${message.text}"`,
+              suggestions: ['Leave my details', 'Anything else?'],
+            }),
+        },
+        multi: {
+          group: 'Replies',
+          label: 'Several bubbles (an array)',
+          reply: () =>
+            server.stamp([
+              { text: 'Got it.' },
+              { text: "Here's what I found — three separate bubbles from one turn." },
+              { text: 'Anything else?' },
+            ]),
+        },
+        streamed: {
+          group: 'Replies',
+          label: 'Streamed, id sent last',
+          reply: (message, { signal }) =>
+            stream(words(`Streaming a reply word by word to "${message.text}". `), signal),
+        },
+
+        richList: {
+          group: 'Rich text',
+          label: 'Bullet list with bold',
+          reply: () => server.stamp({ text: PLANS }),
+        },
+        richSteps: {
+          group: 'Rich text',
+          label: 'Numbered list',
+          reply: () =>
+            server.stamp({
+              text: [
+                'To get started:',
+                '1. Install the package',
+                '2. Pass an **onSendMessage**',
+                '3. There is no step 3',
+              ].join('\n'),
+            }),
+        },
+        richStream: {
+          group: 'Rich text',
+          label: 'Streamed, split mid-marker',
+          // "**Fr" and "ee**" arrive separately: the bold resolves only once the
+          // closing pair lands, because each chunk re-parses the whole text.
+          reply: (message, { signal }) =>
+            stream(
+              [
+                'Here is what we offer:\n* **Fr',
+                'ee** — 100 messages a month\n* **P',
+                'ro** — $9/mo',
+              ],
+              signal
+            ),
+        },
+        richEdge: {
+          group: 'Rich text',
+          label: 'Cases that stay literal',
+          reply: () =>
+            server.stamp({
+              text: [
+                'These stay exactly as written:',
+                'an unclosed **marker',
+                '1.5 million users',
+                '2 * 3 = 6',
+                '*Milk* is italic, but * Milk is a bullet — the space decides.',
+              ].join('\n'),
+            }),
+        },
+        unsafe: {
+          group: 'Rich text',
+          label: 'A <script> tag, as text',
+          // The closing tag is escaped so this page's own <script> survives; the
+          // widget receives the plain characters and renders them as text.
+          reply: () =>
+            server.stamp({ text: 'Rendered as text, never parsed:\n<script>alert(1)<\/script>' }),
+        },
+
+        leadForm: {
+          group: 'Forms',
+          label: 'Lead form',
+          reply: () =>
+            server.stamp({ text: 'Happy to help! Where can we reach you?', form: leadForm }),
+        },
+        planForm: {
+          group: 'Forms',
+          label: 'Select + checkbox → two bubbles',
+          reply: () => server.stamp({ text: 'Let me check your account.', form: planForm }),
+        },
+        rejectingForm: {
+          group: 'Forms',
+          label: 'Form the server rejects',
+          reply: () => server.stamp({ text: 'Go ahead:', form: rejectingForm }),
+        },
+
+        answerFailed: {
+          group: 'Failures',
+          label: 'Answer fails → Retry',
+          once: true,
+          reply: () => {
+            throw Object.assign(new Error('ANSWER_FAILED'), {
+              displayText: "I couldn't answer that just now.",
+              retry: true,
+            });
+          },
+        },
+        streamBroke: {
+          group: 'Failures',
+          label: 'Stream breaks halfway → Retry',
+          once: true,
+          reply: (message, { signal }) =>
+            stream(words('This answer will stop partway through and offer a retry. '), signal, {
+              breakAt: 5,
+            }),
+        },
+        rateLimited: {
+          group: 'Failures',
+          label: 'Rate limited → draft restored',
+          once: true,
+          refused: true,
+          reply: () => {
+            // Refused before anything is recorded: the message was never sent.
+            throw Object.assign(new Error('RATE_LIMITED'), {
+              displayText: "You're sending messages too quickly. Try again in 20 seconds.",
+              restoreDraft: true,
+            });
+          },
+        },
+      };
+
+      // --- The picker --------------------------------------------------------------
+
+      let lastSticky = 'plain';
+
+      function renderChoices() {
+        const groups = {};
+        for (const [key, choice] of Object.entries(REPLIES)) {
+          if (!groups[choice.group]) {
+            const column = document.createElement('div');
+            const title = document.createElement('div');
+            title.className = 'group-title';
+            title.textContent = choice.group;
+            column.appendChild(title);
+            $('#choices').appendChild(column);
+            groups[choice.group] = column;
+          }
+
+          const label = document.createElement('label');
+          const input = document.createElement('input');
+          input.type = 'radio';
+          input.name = 'next-reply';
+          input.value = key;
+          input.checked = key === lastSticky;
+          input.addEventListener('change', () => {
+            if (!choice.once) lastSticky = key;
+          });
+          label.append(input, ` ${choice.label}`);
+          if (choice.once) {
+            const once = document.createElement('em');
+            once.textContent = ' (once)';
+            label.appendChild(once);
+          }
+          groups[choice.group].appendChild(label);
+        }
+      }
+
+      /** The picked choice; a `once` choice resets the picker as it is taken. */
+      function takeChoice() {
+        const key = $('input[name="next-reply"]:checked').value;
+        if (REPLIES[key].once) $(`input[name="next-reply"][value="${lastSticky}"]`).checked = true;
+        return REPLIES[key];
+      }
+
+      // --- The widget --------------------------------------------------------------
+
+      let bot = null;
+
+      function boot() {
+        bot = createChatbot({
+          mount: $('#chat-root'),
+          name: 'Playground',
+          brandColor: '#7c3aed',
+          autoOpen: true,
+          theme: $('#opt-dark').checked ? 'dark' : 'light',
+          collectFeedback: $('#opt-feedback').checked,
+          feedbackClearable: $('#opt-clearable').checked,
+          initialMessages: ['Hi! Pick a reply on the page, then send me anything.'],
+          suggestedMessages: ['Leave my details', 'Anything else?'],
+          // Fresh copies, so the widget never shares objects with the "server".
+          history: server.messages.map((m) => ({ ...m })),
+
+          onReady: (instance) => log('ready', instance.id),
+          onOpen: () => log('open'),
+          onClose: () => log('close'),
+
+          // Stage 1: may transform the draft, or return false to cancel it.
+          beforeSubmitMessage: (draft) => {
+            log('before', `"${draft.text}" (${draft.messageId.slice(0, 8)}…)`);
+            return { ...draft, text: draft.text.trim() };
+          },
+
+          // A chip goes here first. "Leave my details" is answered here; returning
+          // nothing for any other chip hands it on to onSendMessage.
+          onSendSuggestion: async (message) => {
+            if (message.text !== 'Leave my details') {
+              log('chip', `"${message.text}" declined → onSendMessage`);
+              return undefined;
+            }
+            log('chip', `"${message.text}" answered by onSendSuggestion`);
+            server.storeUser(message);
+            await sleep(300);
+            return server.stamp({ text: 'Sure — where can we reach you?', form: leadForm });
+          },
+
+          onSendMessage: async (message, ctx) => {
+            const choice = takeChoice();
+            log('send', `"${message.text}" → ${choice.label}`);
+            await sleep(400);
+            if (!choice.refused) server.storeUser(message);
+            return choice.reply(message, ctx);
+          },
+
+          afterSubmitMessage: (message, reply) => {
+            const ids = (Array.isArray(reply) ? reply : [reply])
+              .filter(Boolean)
+              .map((r) => r.messageId);
+            log('answered', ids.join(', ') || '(no reply)');
+          },
+
+          onFeedbackSubmit: async (feedback) => {
+            log('rate', `${feedback.messageId} → ${feedback.value}`);
+            await server.rate(feedback); // a throw puts the thumbs back
+            log('stored', `${feedback.messageId} = ${feedback.value}`);
+          },
+
+          onMessageError: (error) => log('error', error.message),
+        });
+      }
+
+      // Options apply live through updateConfig(). Thumbs follow collectFeedback
+      // for messages added from then on.
+      $('#opt-feedback').addEventListener('change', (event) => {
+        bot.updateConfig({ collectFeedback: event.target.checked });
+        log('config', `collectFeedback: ${event.target.checked}`);
+      });
+      $('#opt-clearable').addEventListener('change', (event) => {
+        bot.updateConfig({ feedbackClearable: event.target.checked });
+        log('config', `feedbackClearable: ${event.target.checked}`);
+      });
+      $('#opt-dark').addEventListener('change', (event) => {
+        bot.updateConfig({ theme: event.target.checked ? 'dark' : 'light' });
+        log('config', `theme: ${event.target.checked ? 'dark' : 'light'}`);
+      });
+
+      $('#reload').addEventListener('click', () => {
+        bot.destroy(); // also aborts an answer still streaming
+        boot();
+        log('reload', `restored ${server.messages.length} message(s) from the server`);
+      });
+
+      renderChoices();
+      boot();
+      window.addEventListener('beforeunload', () => bot.destroy());
+    </script>
+  </body>
+</html>

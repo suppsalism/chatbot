@@ -10,7 +10,8 @@ import { isAttachedElement } from '../utils/guards';
 
 import { createView } from './view';
 import { initState, bindEffects } from './state';
-import { submitMessage } from './lifecycle';
+import { submitMessage, createTurns } from './lifecycle';
+import { seedConversation } from './history';
 import { safeInvoke } from './safe-invoke';
 
 /**
@@ -21,6 +22,9 @@ import { safeInvoke } from './safe-invoke';
  *   otherwise). Decides ownership, not layout — everything created is a descendant of it, and
  *   destroy() tears it down.
  * @property {string} [instanceId] Internal instance id; auto-generated when omitted.
+ * @property {HistoryEntry[]} [history=[]] An earlier conversation to restore, rendered after
+ *   initialMessages without calling any callback. Read once at creation: not configuration, so
+ *   updateConfig() can't change it and it has no attribute.
  *
  * -- configuration — every field is optional, invalid values fall back to their
  *    default with a console warning rather than throwing --
@@ -35,6 +39,8 @@ import { safeInvoke } from './safe-invoke';
  * @property {boolean} [signature=true] Show the footer credit.
  * @property {boolean} [autoOpen=false] Open the panel on mount.
  * @property {boolean} [collectFeedback=false] Show thumbs up/down on agent messages.
+ * @property {boolean} [feedbackClearable=false] Clicking the active thumb clears the rating,
+ *   calling onFeedbackSubmit with value: null.
  * @property {string} [sessionId] Stamped on every lifecycle payload; a UUID is generated when omitted.
  *
  * -- message lifecycle --
@@ -42,14 +48,14 @@ import { safeInvoke } from './safe-invoke';
  *   (object|false|Promise<object|false>)} [beforeSubmitMessage] Transform or cancel (return false)
  *   before the user bubble renders.
  * @property {(message: {text: string, messageId: string, sessionId: string, timestamp: number},
- *   ctx: {history: object[], config: object}) => (SendResult|Promise<SendResult>)}
- *   [onSendMessage] REQUIRED — throws synchronously at construction if omitted. Produces the reply;
- *   core never retries.
+ *   ctx: SendContext) => (SendResult|Promise<SendResult>)}
+ *   [onSendMessage] REQUIRED — throws synchronously at construction if omitted. Produces the reply.
+ *   A throw renders an error bubble, shaped by the thrown value's SendErrorOptions.
  * @property {(message: object, reply: Reply|Reply[]) => (void|Promise<void>)}
  *   [afterSubmitMessage] Fire-and-forget; a throw is caught and routed to onMessageError. Receives
  *   whatever shape onSendMessage returned — an array in, an array out.
  * @property {(message: {text: string, messageId: string, sessionId: string, timestamp: number},
- *   ctx: {history: object[], config: object}) =>
+ *   ctx: SendContext) =>
  *   (SendResult|false|void|Promise<SendResult|false|void>)} [onSendSuggestion] Answers a
  *   suggestion chip in place of onSendMessage — same arguments, same return shapes, same error
  *   handling. Return nothing to hand the chip to onSendMessage after all, or `false` synchronously
@@ -60,10 +66,46 @@ import { safeInvoke } from './safe-invoke';
  * @property {(bot: ChatbotInstance) => void} [onReady] Widget mounted and interactive.
  * @property {() => void} [onOpen] Panel opened.
  * @property {() => void} [onClose] Panel closed.
- * @property {(feedback: {messageId: string, value: 'up'|'down'}) => void} [onFeedbackSubmit] Only
- *   fires when collectFeedback is on.
+ * @property {(feedback: {messageId: string, value: 'up'|'down'|null}) => (void|Promise<void>)}
+ *   [onFeedbackSubmit] Only fires when collectFeedback is on. `null` means the rating was cleared,
+ *   and only occurs with feedbackClearable. A throw or rejection puts the thumbs back to the rating
+ *   they showed before.
  * @property {(error: Error, message: object) => void} [onMessageError] Called after any lifecycle
  *   error has already been degraded visibly (error bubble rendered, composer unlocked, etc).
+ */
+
+/**
+ * One message of a restored conversation.
+ *
+ * @typedef {Object} HistoryEntry
+ * @property {'user'|'agent'} role
+ * @property {string} text
+ * @property {string} messageId Kept exactly as given; generated (with a warning) when missing.
+ * @property {'up'|'down'|null} [feedback] Shown as the active thumb when collectFeedback is on.
+ * @property {number} [timestamp] Defaults to the time of creation.
+ */
+
+/**
+ * The second argument of onSendMessage and onSendSuggestion.
+ *
+ * @typedef {Object} SendContext
+ * @property {object[]} history The conversation so far, this message included. A message
+ *   refused with restoreDraft is taken out of it.
+ * @property {object} config The current resolved config.
+ * @property {AbortSignal} signal Aborted by destroy(). Pass it to fetch() so a reply in flight
+ *   stops with the widget; a stream stops being read either way.
+ */
+
+/**
+ * Properties read off whatever onSendMessage (or onSendSuggestion) throws, to
+ * shape the error bubble. All optional; any object may carry them.
+ *
+ * @typedef {Object} SendErrorOptions
+ * @property {string} [displayText] Replaces "Something went wrong. Please try again."
+ * @property {boolean} [retry] Adds a Retry button that runs stage 2 again with the same message —
+ *   same messageId, no second user bubble.
+ * @property {boolean} [restoreDraft] The message was refused: its text goes back in the composer,
+ *   its bubble is marked "Not sent", and it is removed from history. Wins over retry.
  */
 
 /**
@@ -73,13 +115,19 @@ import { safeInvoke } from './safe-invoke';
  * per element. An async iterable streams chunks into a single bubble and so
  * carries no form.
  *
- * @typedef {Reply|Reply[]|string|AsyncIterable<string|{text: string}>} SendResult
+ * A stream chunk may carry `messageId` — alone or with `text` — to give the
+ * streamed bubble the caller's id; the thumbs appear once the stream ends.
+ *
+ * @typedef {Reply|Reply[]|string|AsyncIterable<string|{text?: string, messageId?: string}>}
+ *   SendResult
  */
 
 /**
  * One agent message.
  *
  * @typedef {Object} Reply
+ * @property {string} [messageId] The caller's id for this message — what onFeedbackSubmit and
+ *   afterSubmitMessage then carry. A UUID is generated when omitted.
  * @property {string} text Required. Parsed for rich text — `**bold**`, `*italic*`, `* ` bullet
  *   lists, `1. ` numbered lists, `\n` line breaks. Agent text only; what the user typed is never
  *   parsed.
@@ -118,7 +166,8 @@ import { safeInvoke } from './safe-invoke';
  * @property {(text: string) => Promise<void>} submit Programmatic message; runs the full lifecycle.
  * @property {(patch: Partial<CreateChatbotOptions>) => void} updateConfig Re-validates, merges, re-applies DOM effects.
  * @property {() => {open: boolean, messages: object[], pending: boolean}} getState
- * @property {() => void} destroy Removes DOM, unbinds listeners, disposes effects.
+ * @property {() => void} destroy Removes DOM, unbinds listeners, disposes effects, and aborts
+ *   every reply in flight.
  */
 
 /**
@@ -129,7 +178,7 @@ import { safeInvoke } from './safe-invoke';
  * @returns {ChatbotInstance}
  */
 export function createChatbot(options = {}) {
-  const { mount = document.body, instanceId = generateUuid(), ...rest } = options;
+  const { mount = document.body, instanceId = generateUuid(), history, ...rest } = options;
 
   if (!isAttachedElement(mount)) {
     throw new Error('[ss-chat] mount must be an attached Element');
@@ -145,7 +194,9 @@ export function createChatbot(options = {}) {
   const getConfig = () => resolvedConfig;
 
   return createRoot((dispose) => {
-    const state = initState(resolvedConfig);
+    const seed = seedConversation(resolvedConfig, history);
+    const state = initState(resolvedConfig, seed);
+    const turns = createTurns();
     const shell = mountShell({ mount, instanceId, config: resolvedConfig });
     const iframe = mountIframe({ shell, instanceId, config: resolvedConfig });
 
@@ -172,12 +223,13 @@ export function createChatbot(options = {}) {
       getConfig,
       state,
       callbacks,
+      turns,
       closeChat,
       toggleChat,
     });
 
-    state.conversation().forEach((entry) => {
-      view.appendMessage({ role: entry.role, text: entry.text, messageId: entry.messageId });
+    seed.forEach(({ role, text, messageId, feedback }) => {
+      view.appendMessage({ role, text, messageId, feedback });
     });
 
     bindEffects({ state, shell, view });
@@ -189,7 +241,7 @@ export function createChatbot(options = {}) {
       toggle: toggleChat,
 
       submit(text) {
-        return submitMessage({ text, config: resolvedConfig, view, state, callbacks });
+        return submitMessage({ text, config: resolvedConfig, view, state, callbacks, turns });
       },
 
       updateConfig(patch) {
@@ -208,6 +260,8 @@ export function createChatbot(options = {}) {
       },
 
       destroy() {
+        // First, so a turn in flight sees the abort before its next render.
+        turns.abortAll();
         view.destroy();
         iframe.destroy();
         shell.destroy();
