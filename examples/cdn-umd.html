@@ -4,21 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>@suppsalismjs/chatbot — CDN / UMD</title>
-    <style>
-      body {
-        font:
-          16px/1.6 system-ui,
-          sans-serif;
-        max-width: 42rem;
-        margin: 4rem auto;
-        padding: 0 1.5rem;
-      }
-      code {
-        background: #f1f5f9;
-        padding: 0.15em 0.4em;
-        border-radius: 4px;
-      }
-    </style>
+    <link rel="stylesheet" href="./shared/example.css" />
+    <script src="./shared/log.js"></script>
   </head>
   <body>
     <h1>CDN / UMD</h1>
@@ -29,6 +16,12 @@
     </p>
     <p>This page has no backend: <code>onSendMessage</code> just echoes after a short delay.</p>
     <button id="help">Need help?</button>
+
+    <div class="log-header">
+      <h2>Log</h2>
+      <button type="button" id="clear-log">Clear</button>
+    </div>
+    <pre id="log" aria-live="polite"></pre>
 
     <script>
       window.ssChat = window.ssChat || [];
@@ -42,15 +35,18 @@
           initialMessages: ['Hi! Ask me anything — I only echo, but the UI is real.'],
           suggestedMessages: ['What is this?', 'How do I install it?'],
           collectFeedback: true,
+          onReady: (bot) => log('ready', `${bot.id} — SsChat.instances[0]`),
           onSendMessage: async (message) => {
+            log('send', `"${message.text}"`);
             await new Promise((resolve) => setTimeout(resolve, 600));
             return `You said: "${message.text}"`;
           },
+          // Every thumb is locked while this promise is pending.
           onFeedbackSubmit: (fb) =>
             new Promise((resolve) => {
-              console.log('feedback pending', fb);
+              log('rate', `${fb.messageId} → ${fb.value} (pending)`);
               setTimeout(() => {
-                console.log('feedback resolved', fb);
+                log('rated', `${fb.messageId} = ${fb.value}`);
                 resolve();
               }, 1500);
             }),
@@ -65,6 +61,7 @@
     <script defer>
       document.querySelector('#help').addEventListener('click', () => {
         window.SsChat.instances[0].toggle();
+        log('toggle', "from the page's own button");
       });
     </script>
   </body>

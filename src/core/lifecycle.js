@@ -43,6 +43,31 @@ export function createTurns() {
   };
 }
 
+/**
+ * One stream chunk → the text it adds ('' for none) and the id it carries, if
+ * any. A string is text; an object may carry `text`, `messageId`, or both.
+ */
+function readChunk(chunk) {
+  if (typeof chunk === 'string') return { text: chunk };
+  if (chunk && typeof chunk === 'object') {
+    return {
+      text: typeof chunk.text === 'string' ? chunk.text : '',
+      messageId: chunk.messageId === undefined ? undefined : resolveReplyId(chunk.messageId),
+    };
+  }
+  warn(`ignoring a stream chunk of type ${typeof chunk} — yield a string or { text }`);
+  return { text: '' };
+}
+
+/** Calls an iterator's return(), as for-await does on an early exit. Never throws. */
+async function closeIterator(iterator) {
+  try {
+    await iterator.return?.();
+  } catch {
+    // the stream is being abandoned; its own cleanup failing changes nothing
+  }
+}
+
 /** The caller's id when it gave a usable one, a fresh UUID otherwise. */
 function resolveReplyId(candidate) {
   if (candidate === undefined) return generateUuid();
@@ -131,36 +156,41 @@ export async function renderResult(result, { view, state, signal, progress = {} 
     let handle = null;
     let text = '';
 
-    for await (const chunk of result) {
-      // Breaking out of for-await calls the iterator's return(), so the
-      // consumer's generator is closed rather than left running.
-      if (signal?.aborted) break;
+    // Iterated by hand rather than with for-await: the async transform the
+    // cjs/es/umd builds go through miscompiles `break` and `continue` inside a
+    // for-await ("_interrupt is not defined"), and stopping early on abort
+    // needs one of them. So the loop has neither, and closing the iterator —
+    // what for-await's break would have done — is explicit.
+    const iterator = result[Symbol.asyncIterator]();
+    try {
+      let step = await iterator.next();
+      while (!step.done && !signal?.aborted) {
+        const chunk = readChunk(step.value);
+        if (chunk.messageId !== undefined) messageId = chunk.messageId;
 
-      let piece;
-      if (typeof chunk === 'string') {
-        piece = chunk;
-      } else if (chunk && typeof chunk === 'object') {
-        if (chunk.messageId !== undefined) messageId = resolveReplyId(chunk.messageId);
-        piece = typeof chunk.text === 'string' ? chunk.text : '';
-      } else {
-        warn(`ignoring a stream chunk of type ${typeof chunk} — yield a string or { text }`);
-        continue;
+        // An id-only chunk adds no text, and a bubble only opens for text.
+        if (chunk.text) {
+          text += chunk.text;
+          if (!handle) {
+            view.hideTyping();
+            handle = view.beginAgentMessage({ messageId });
+            progress.partial = handle.message;
+          }
+          handle.update(text);
+        }
+
+        step = await iterator.next();
       }
-
-      // An id-only chunk adds no text, and a bubble only opens for text.
-      if (piece === '') continue;
-      text += piece;
-
-      if (!handle) {
-        view.hideTyping();
-        handle = view.beginAgentMessage({ messageId });
-        progress.partial = handle.message;
-      }
-
-      handle.update(text);
+    } catch (error) {
+      await closeIterator(iterator);
+      throw error;
     }
 
-    if (signal?.aborted) return { messageId, text };
+    // Destroyed mid-stream: close the consumer's generator rather than leave it running.
+    if (signal?.aborted) {
+      await closeIterator(iterator);
+      return { messageId, text };
+    }
 
     if (!handle) {
       warn('onSendMessage returned a stream that yielded nothing — nothing to render');

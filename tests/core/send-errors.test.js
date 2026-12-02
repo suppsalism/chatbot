@@ -33,7 +33,7 @@ describe('errors thrown from onSendMessage', () => {
   it('reads the options off a thrown plain object too', async () => {
     w.boot({
       onSendMessage: () => {
-        throw { displayText: 'nope' }; // eslint-disable-line no-throw-literal
+        throw { displayText: 'nope' };
       },
       onMessageError: () => {},
     });

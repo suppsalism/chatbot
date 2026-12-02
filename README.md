@@ -257,7 +257,7 @@ createChatbot({ sessionId, history, collectFeedback: true, onSendMessage });
 
 A malformed entry is dropped with a console warning, never thrown — a missing
 `messageId` is generated, and an unknown `feedback` value just shows no rating.
-[`examples/feedback-and-errors.html`](./examples/feedback-and-errors.html) has a
+[`examples/playground.html`](./examples/playground.html) has a
 **Reload** button that rebuilds the widget from what a fake server stored.
 
 ## Message lifecycle
@@ -435,7 +435,7 @@ means the message itself wasn't accepted, so resending it unchanged would fail
 the same way. That's why `restoreDraft` wins: the user can still resend the
 text, and can edit it first.
 
-[`examples/feedback-and-errors.html`](./examples/feedback-and-errors.html) lets
+[`examples/playground.html`](./examples/playground.html) lets
 you make the next request fail each of these ways, alongside clearable and
 refused ratings.
 
@@ -956,10 +956,11 @@ breaking widgets already deployed on pages you don't control.
 
 ## Examples
 
-Six runnable pages in [`examples/`](./examples), covering the UMD/CDN global,
-the `<ss-chat>` element, a streamed reply, reply forms, rich text, and feedback
-and errors against a backend — clearable ratings, Retry, a refused message
-restored to the composer, ids streamed last, and history restored on reload:
+Three runnable pages in [`examples/`](./examples): the UMD/CDN global, the
+`<ss-chat>` element, and a playground where you pick what the next reply should
+be — plain, several bubbles, streamed, rich text, forms, or a failure with Retry
+or a restored draft — and watch every callback in a log. The playground also
+covers clearable ratings and history restored on reload:
 
 ```bash
 npm install && npm run build

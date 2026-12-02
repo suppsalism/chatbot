@@ -4,24 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>@suppsalismjs/chatbot — &lt;ss-chat&gt; custom element</title>
-    <style>
-      body {
-        font:
-          16px/1.6 system-ui,
-          sans-serif;
-        max-width: 42rem;
-        margin: 4rem auto;
-        padding: 0 1.5rem;
-      }
-      code {
-        background: #f1f5f9;
-        padding: 0.15em 0.4em;
-        border-radius: 4px;
-      }
-      button {
-        margin-right: 0.5rem;
-      }
-    </style>
+    <link rel="stylesheet" href="./shared/example.css" />
+    <script src="./shared/log.js"></script>
   </head>
   <body>
     <h1>&lt;ss-chat&gt;</h1>
@@ -36,6 +20,12 @@
     <button id="add">Add a third widget</button>
     <button id="remove">Remove it</button>
 
+    <div class="log-header">
+      <h2>Log</h2>
+      <button type="button" id="clear-log">Clear</button>
+    </div>
+    <pre id="log" aria-live="polite"></pre>
+
     <!-- shared default: name "Assistant" -->
     <ss-chat id="first" data-orientation="right"></ss-chat>
     <!-- its own attribute wins over the shared default -->
@@ -47,11 +37,13 @@
       defineChatElement({
         name: 'Assistant',
         signature: false,
-        onSendMessage: async (message, { history }) => {
+        onSendMessage: async (message, { history, config }) => {
+          log('send', `${config.name}: "${message.text}"`);
           await new Promise((resolve) => setTimeout(resolve, 400));
           return `Turn ${history.length}: you said "${message.text}"`;
         },
-        onOpen: () => console.log('opened'),
+        onReady: (bot) => log('ready', bot.id),
+        onOpen: () => log('open'),
       });
 
       const first = document.querySelector('#first');
@@ -59,6 +51,7 @@
       document.querySelector('#toggle-theme').addEventListener('click', () => {
         const next = first.dataset.theme === 'dark' ? 'light' : 'dark';
         first.dataset.theme = next; // attributeChangedCallback -> updateConfig
+        log('attribute', `data-theme="${next}" → updateConfig()`);
       });
 
       let extra = null;
@@ -68,15 +61,18 @@
         extra.dataset.name = 'Added later';
         // Boots automatically the instant it is connected.
         document.body.appendChild(extra);
+        log('connect', 'a third <ss-chat> booted itself');
       });
 
       document.querySelector('#remove').addEventListener('click', () => {
-        extra?.remove(); // disconnectedCallback -> destroy()
+        if (!extra) return;
+        extra.remove(); // disconnectedCallback -> destroy()
         extra = null;
+        log('remove', 'the third <ss-chat> → destroy()');
       });
 
       first.addEventListener('ss-chat:ready', (event) => {
-        console.log('ready', event.detail.bot.id);
+        log('event', `ss-chat:ready on #first (${event.detail.bot.id})`);
       });
     </script>
   </body>
